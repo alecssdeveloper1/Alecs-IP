@@ -2,7 +2,7 @@
 // @name         Alecs IP
 // @license      MIT
 // @namespace    https://alecs.local/alecs-ip
-// @version      2026.2.6
+// @version      2026.2.7
 // @description  Production IP/geo toolkit — by alecs (live swap cam/fake, no F5)
 // @author       alecs
 // @connect      nominatim.openstreetmap.org
@@ -59,10 +59,10 @@
         name: 'Alecs IP',
         id: 'alecs-ip',
         author: 'alecs',
-        version: '2026.2.6',
+        version: '2026.2.7',
         build: 'production',
         logTag: '[Alecs-IP]',
-        ua: 'Alecs-IP/2026.2.6 (userscript; by alecs)'
+        ua: 'Alecs-IP/2026.2.7 (userscript; by alecs)'
     });
 
     // --- 1. CSS INJECTION ---
@@ -1463,16 +1463,31 @@
         showToast(mode === 'real' ? '📷 Cameră REALĂ live…' : '🎬 Fake media live…', null, 'rgba(0,100,160,0.92)');
         const res = await swap(mode);
         if (res && res.ok) {
+            const live = res.trackLive ? 'live' : 'ended';
+            const prev = typeof res.previewUpdated === 'number' ? res.previewUpdated : 0;
             showToast(
                 mode === 'real'
-                    ? `📷 Cameră reală ON (replace ${res.replaced || 0})`
-                    : `🎬 Fake ON (replace ${res.replaced || 0}) — fără F5`,
+                    ? `📷 Real ON · replace ${res.replaced || 0} · track ${live}`
+                    : `🎬 Fake ON · replace ${res.replaced || 0} · track ${live} · prev ${prev}`,
                 null,
                 'rgba(0,140,0,0.92)'
             );
-            logDev('SYS', `Live swap ${mode}: replaced=${res.replaced || 0}`);
+            logDev('SYS', `Live swap ${mode}: replaced=${res.replaced || 0} failed=${res.failed || 0} trackLive=${!!res.trackLive} preview=${prev}`);
+            try {
+                unsafeWindow.__ALECS_SWAP_DIAG__ = {
+                    at: Date.now(),
+                    mode,
+                    replaced: res.replaced || 0,
+                    failed: res.failed || 0,
+                    trackLive: !!res.trackLive,
+                    trackId: res.trackId || null,
+                    previewUpdated: prev,
+                    errors: res.errors || []
+                };
+            } catch (e) {}
         } else {
             showToast(`⚠️ Swap eșuat: ${(res && res.error) || 'unknown'} — încearcă pe chat activ`, null, 'rgba(180,80,0,0.92)');
+            logDev('ERR', `Live swap ${mode} failed: ${(res && res.error) || 'unknown'}`);
         }
         return res;
     }
@@ -1514,6 +1529,16 @@
                     const dim = await probeVideoSize(blobUrl);
                     if (dim) fitOmeResolution(dim.w, dim.h);
                     else fitOmeResolution(720, 1280);
+                } else if (isImage) {
+                    try {
+                        const dim = await new Promise((resolve) => {
+                            const img = new Image();
+                            img.onload = () => resolve({ w: img.naturalWidth || 0, h: img.naturalHeight || 0 });
+                            img.onerror = () => resolve(null);
+                            img.src = blobUrl;
+                        });
+                        if (dim && dim.w && dim.h) fitOmeResolution(dim.w, dim.h);
+                    } catch (e) {}
                 }
                 if (FAKE_CONFIG.antiBanFrames) {
                     FAKE_CONFIG.antiBanFrames = false;
@@ -1553,19 +1578,23 @@
     }
 
     function installFakeCameraMainWorld() {
-        if (unsafeWindow.__OME_IP_FAKE_HOOKED__) {
-            syncFakeCamToPage();
+        const HOOK_REV = 20260207;
+        syncFakeCamToPage();
+        // Already on latest hook revision — only sync cfg
+        if (unsafeWindow.__OME_IP_FAKE_HOOKED__ && unsafeWindow.__OME_IP_FAKE_HOOK_REV__ === HOOK_REV) {
             return;
         }
-        syncFakeCamToPage();
+        // Older hook still present: reinject full module (GUM wrappers + live swap 2.7)
+        // Native refs are preserved via __OME_NATIVE_GUM__ / __OME_NATIVE_ENUM__
 
         const script = document.createElement('script');
         script.textContent = `(function () {
-            if (window.__OME_IP_FAKE_HOOKED__) return;
+            var HOOK_REV = ${HOOK_REV};
+            if (window.__OME_IP_FAKE_HOOKED__ && window.__OME_IP_FAKE_HOOK_REV__ === HOOK_REV) return;
             window.__OME_IP_FAKE_HOOKED__ = true;
+            window.__OME_IP_FAKE_HOOK_REV__ = HOOK_REV;
 
             const cfg = () => window.__OME_IP_FAKE__ || {};
-            let animId = null;
 
             function isImageUrl(url, flag) {
                 if (flag) return true;
@@ -1659,8 +1688,27 @@
                 return createProcessedStream(media.el, true);
             }
 
+            function drawContain(ctx, src, cw, ch, jitter) {
+                var sw = src.videoWidth || src.naturalWidth || src.width || cw;
+                var sh = src.videoHeight || src.naturalHeight || src.height || ch;
+                if (!sw || !sh) {
+                    ctx.drawImage(src, 0, 0, cw, ch);
+                    return;
+                }
+                var scale = Math.min(cw / sw, ch / sh);
+                var dw = sw * scale;
+                var dh = sh * scale;
+                var dx = (cw - dw) / 2 + (jitter ? jitter.x : 0);
+                var dy = (ch - dh) / 2 + (jitter ? jitter.y : 0);
+                ctx.fillStyle = '#000';
+                ctx.fillRect(0, 0, cw, ch);
+                ctx.drawImage(src, dx, dy, dw, dh);
+            }
+
             async function createProcessedStream(source, isFake) {
-                if (animId) { cancelAnimationFrame(animId); animId = null; }
+                // Per-stream animation id — never share across tracks (fixes freeze/black after swap)
+                var localAnimId = null;
+                var alive = true;
                 var c = cfg();
                 var canvas = document.createElement('canvas');
                 canvas.width = c.width || 640;
@@ -1680,32 +1728,37 @@
                 }
 
                 function drawFrame() {
-                    if (!animId) return;
+                    if (!alive) return;
                     try {
                         var tag = drawSource.tagName || '';
                         var ready = tag === 'IMG' || tag === 'CANVAS' || (drawSource.readyState >= 2);
                         if (ready) {
                             if (c.antiBanFrames) {
-                                var jX = (Math.random() - 0.5);
-                                var jY = (Math.random() - 0.5);
                                 ctx.globalAlpha = Math.random() < 0.02 ? 0.99 : 1;
-                                ctx.drawImage(drawSource, jX, jY, canvas.width, canvas.height);
+                                drawContain(ctx, drawSource, canvas.width, canvas.height, {
+                                    x: (Math.random() - 0.5),
+                                    y: (Math.random() - 0.5)
+                                });
                             } else {
                                 ctx.globalAlpha = 1;
-                                ctx.drawImage(drawSource, 0, 0, canvas.width, canvas.height);
+                                drawContain(ctx, drawSource, canvas.width, canvas.height, null);
                             }
                         }
                     } catch (err) {}
-                    animId = requestAnimationFrame(drawFrame);
+                    localAnimId = requestAnimationFrame(drawFrame);
                 }
-                animId = requestAnimationFrame(drawFrame);
+                localAnimId = requestAnimationFrame(drawFrame);
 
                 var stream = canvas.captureStream(30);
                 var track = stream.getVideoTracks()[0];
                 if (track) {
                     var origStop = track.stop.bind(track);
                     track.stop = function () {
-                        if (animId) { cancelAnimationFrame(animId); animId = null; }
+                        alive = false;
+                        if (localAnimId) {
+                            cancelAnimationFrame(localAnimId);
+                            localAnimId = null;
+                        }
                         try {
                             if (isFake) {
                                 if (drawSource.tagName === 'VIDEO') {
@@ -1915,15 +1968,19 @@
                 return devices;
             };
 
-            // Live swap without page refresh (fake <-> real)
+            // Live swap without page refresh (fake <-> real) — 2026.2.7
+            // await replaceTrack; stop OLD tracks AFTER swap; per-stream canvas anim
             window.__ALECS_LIVE_SWAP__ = async function (mode) {
+                var oldStream = null;
                 try {
                     if (!window.__OME_IP_FAKE__) window.__OME_IP_FAKE__ = {};
                     var videoTrack = null;
                     var newStream = null;
+                    var errors = [];
 
                     if (mode === 'real') {
                         window.__OME_IP_FAKE__.enabled = false;
+                        // Video-only — do not touch mic / audio senders
                         newStream = await originalGUM({ video: true, audio: false });
                         videoTrack = newStream.getVideoTracks()[0] || null;
                     } else {
@@ -1939,58 +1996,137 @@
                         videoTrack = newStream.getVideoTracks()[0] || null;
                     }
 
-                    if (!videoTrack) return { ok: false, error: 'no_video_track' };
+                    if (!videoTrack) return { ok: false, error: 'no_video_track', mode: mode };
 
-                    try {
-                        if (window.__ALECS_LIVE_VIDEO__ && window.__ALECS_LIVE_VIDEO__ !== newStream) {
-                            window.__ALECS_LIVE_VIDEO__.getVideoTracks().forEach(function (t) {
-                                try { t.stop(); } catch (e) {}
-                            });
-                        }
-                    } catch (e) {}
+                    oldStream = window.__ALECS_LIVE_VIDEO__ || null;
+                    // Keep old stream alive until replaceTrack succeeds (shared anim bug was here)
                     window.__ALECS_LIVE_VIDEO__ = newStream;
 
                     var replaced = 0;
-                    (window.__OME_IP_PCS__ || []).forEach(function (pc) {
+                    var failed = 0;
+                    var pcs = window.__OME_IP_PCS__ || [];
+                    var jobs = [];
+                    pcs.forEach(function (pc) {
                         if (!pc || typeof pc.getSenders !== 'function') return;
                         pc.getSenders().forEach(function (s) {
-                            if (s.track && s.track.kind === 'video') {
-                                try {
-                                    s.replaceTrack(videoTrack);
-                                    replaced++;
-                                } catch (e) {}
-                            }
+                            if (!s || !s.track || s.track.kind !== 'video') return;
+                            jobs.push(
+                                Promise.resolve()
+                                    .then(function () { return s.replaceTrack(videoTrack); })
+                                    .then(function () { replaced++; })
+                                    .catch(function (e) {
+                                        failed++;
+                                        errors.push(String(e && e.message || e));
+                                    })
+                            );
+                        });
+                    });
+                    if (jobs.length) await Promise.all(jobs);
+
+                    // Verify actual sender tracks after settle
+                    var verified = 0;
+                    pcs.forEach(function (pc) {
+                        if (!pc || typeof pc.getSenders !== 'function') return;
+                        pc.getSenders().forEach(function (s) {
+                            if (s && s.track && s.track.id === videoTrack.id) verified++;
                         });
                     });
 
+                    // Preview: only muted local videos that currently show OLD live track (or tagged)
+                    var previewUpdated = 0;
+                    var oldTrackIds = {};
+                    try {
+                        if (oldStream && typeof oldStream.getVideoTracks === 'function') {
+                            oldStream.getVideoTracks().forEach(function (t) { oldTrackIds[t.id] = true; });
+                        }
+                    } catch (e) {}
                     document.querySelectorAll('video').forEach(function (v) {
                         try {
+                            if (!(v.muted || v.defaultMuted)) return;
+                            if (v.dataset && v.dataset.alecsRemote === '1') return;
                             var s = v.srcObject;
                             if (!s || typeof s.getVideoTracks !== 'function') return;
-                            var old = s.getVideoTracks();
-                            if (!old.length) return;
-                            // Prefer muted/local preview
-                            if (!(v.muted || v.defaultMuted)) return;
+                            var oldTracks = s.getVideoTracks();
+                            if (!oldTracks.length) return;
+                            var ownsOld = oldTracks.some(function (t) { return oldTrackIds[t.id]; });
+                            var tagged = v.dataset && v.dataset.alecsLocalPreview === '1';
+                            if (!ownsOld && !tagged && Object.keys(oldTrackIds).length) return;
                             try {
-                                s.removeTrack(old[0]);
+                                if (v.dataset) v.dataset.alecsLocalPreview = '1';
+                                s.removeTrack(oldTracks[0]);
                                 s.addTrack(videoTrack);
+                                previewUpdated++;
                             } catch (e) {
                                 try {
                                     v.srcObject = new MediaStream([videoTrack].concat(s.getAudioTracks()));
-                                } catch (e2) {}
+                                    if (v.dataset) v.dataset.alecsLocalPreview = '1';
+                                    previewUpdated++;
+                                } catch (e2) {
+                                    errors.push('preview:' + String(e2 && e2.message || e2));
+                                }
                             }
                         } catch (e) {}
                     });
 
-                    console.log('[Alecs-IP] Live swap', mode, 'replaced', replaced);
-                    return { ok: true, replaced: replaced, mode: mode };
+                    // Stop OLD video tracks only AFTER replace + preview (prevents killing new canvas anim)
+                    if (oldStream && oldStream !== newStream) {
+                        try {
+                            oldStream.getVideoTracks().forEach(function (t) {
+                                try { t.stop(); } catch (e) {}
+                            });
+                        } catch (e) {}
+                    }
+
+                    var trackLive = !!(videoTrack && videoTrack.readyState === 'live');
+                    var ok = trackLive && (replaced > 0 || verified > 0 || jobs.length === 0);
+                    // No active PC yet is still ok — next GUM/Start will use new cfg
+                    if (jobs.length === 0 && trackLive) ok = true;
+
+                    var diag = {
+                        ok: ok,
+                        mode: mode,
+                        replaced: replaced,
+                        failed: failed,
+                        verified: verified,
+                        previewUpdated: previewUpdated,
+                        trackLive: trackLive,
+                        trackId: videoTrack.id || null,
+                        trackLabel: videoTrack.label || '',
+                        pcCount: pcs.length,
+                        senderJobs: jobs.length,
+                        errors: errors
+                    };
+                    window.__ALECS_SWAP_DIAG__ = Object.assign({ at: Date.now() }, diag);
+                    console.log('[Alecs-IP] Live swap', diag);
+                    if (!ok && failed > 0 && replaced === 0) {
+                        return Object.assign({ error: errors[0] || 'replaceTrack_failed' }, diag);
+                    }
+                    return diag;
                 } catch (err) {
                     console.error('[Alecs-IP] Live swap failed', err);
-                    return { ok: false, error: String(err && err.message || err) };
+                    // Rollback pointer if new stream created but unused
+                    try {
+                        if (oldStream) window.__ALECS_LIVE_VIDEO__ = oldStream;
+                    } catch (e) {}
+                    return { ok: false, error: String(err && err.message || err), mode: mode };
                 }
             };
 
-            console.log('[Alecs-IP] Fake Camera main-world hook installed (live swap ready)');
+            window.__ALECS_SWAP_STATUS__ = function () {
+                var d = window.__ALECS_SWAP_DIAG__ || null;
+                var live = window.__ALECS_LIVE_VIDEO__ || null;
+                var vt = live && live.getVideoTracks ? live.getVideoTracks()[0] : null;
+                return {
+                    last: d,
+                    liveTrackId: vt && vt.id || null,
+                    liveTrackState: vt && vt.readyState || null,
+                    liveTrackLabel: vt && vt.label || null,
+                    pcCount: (window.__OME_IP_PCS__ || []).length,
+                    fakeEnabled: !!(window.__OME_IP_FAKE__ && window.__OME_IP_FAKE__.enabled)
+                };
+            };
+
+            console.log('[Alecs-IP] Fake Camera main-world hook installed (live swap 2026.2.7)');
         })();`;
         (document.head || document.documentElement).appendChild(script);
         script.remove();

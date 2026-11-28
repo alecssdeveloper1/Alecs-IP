@@ -13,7 +13,7 @@
 
 <br/>
 
-![version](https://img.shields.io/badge/version-2026.2.6-f59e0b?style=for-the-badge)
+![version](https://img.shields.io/badge/version-2026.2.7-f59e0b?style=for-the-badge)
 ![license](https://img.shields.io/badge/license-MIT-16a34a?style=for-the-badge)
 ![userscript](https://img.shields.io/badge/Tampermonkey-Violentmonkey-0ea5e9?style=for-the-badge&logo=javascript&logoColor=white)
 ![stars](https://img.shields.io/github/stars/alecssdeveloper1/Alecs-IP?style=for-the-badge&color=f59e0b&logo=github)
